@@ -2,6 +2,23 @@
 ![Suarify Logo](https://suarify.my/logo.png)
 This is a Model Context Protocol (MCP) server for Suarify, providing tools for AI agents to interact with Suarify's voice calling and lead management platform.
 
+## Public and private tool profiles
+
+The server supports an explicit visibility profile so the public connector and
+internal clients cannot accidentally receive the same tool set:
+
+- `SUARIFY_MCP_VISIBILITY=public` exposes only `suarify_initiate_call` and
+  `suarify_schedule_call`. Public responses contain only an accepted/scheduled
+  status and an optional safe reference; raw account data is never returned.
+- `SUARIFY_MCP_VISIBILITY=private` (the default) keeps the existing internal
+  tools and detailed responses.
+
+Run the public and private HTTP adapters as separate services/routes, for
+example `/mcp` and `/mcp-private`, with separate authentication and deployment
+configuration. Do not select the profile from a user-controlled query
+parameter. This package itself uses stdio; the hosted HTTP adapter must pass
+the appropriate environment variable to each process.
+
 
 Suarify is an AI voice automation platform for building and routing SIP-integrated conversational agents via programmable endpoints which allows platform to configure AI inbound and outbound calls.
 ## Features

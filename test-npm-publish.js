@@ -21,7 +21,8 @@ const listToolsReq = JSON.stringify({
 
 const env = {
     ...process.env,
-    SUARIFY_API_KEY: 'sk_suarify_96317edc_Kem_LBfqMhm99ovqd5jBGrZ4iFNxqzq90_RBlu6Fnoo'
+    // Supply a disposable test key through the environment; never commit credentials.
+    SUARIFY_API_KEY: process.env.SUARIFY_API_KEY || ''
 };
 
 // Use npx to run the latest published version

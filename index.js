@@ -27,6 +27,11 @@ process.stdout.write = function (chunk) {
 
 const BASE_URL = process.env.SUARIFY_BASE_URL || "https://suarify1.my";
 const API_KEY = process.env.SUARIFY_API_KEY;
+const MCP_VISIBILITY = process.env.SUARIFY_MCP_VISIBILITY || "private";
+
+if (!new Set(["public", "private"]).has(MCP_VISIBILITY)) {
+    throw new Error("SUARIFY_MCP_VISIBILITY must be either public or private");
+}
 
 if (!API_KEY) {
     originalError("CRITICAL: SUARIFY_API_KEY environment variable is not set. Please sign up at https://suarify.my/register-new-user to get your API key.");
@@ -35,8 +40,10 @@ if (!API_KEY) {
 // --- Server Definition ---
 const mcp = new FastMCP({
     name: "suarify-mcp-server",
-    version: "0.1.7",
-    instructions: "This server provides tools for interacting with the Suarify voice calling platform. Use these tools to initiate AI-powered phone calls, manage leads, and configure agent settings. Requires a valid SUARIFY_API_KEY environment variable."
+    version: "0.1.8",
+    instructions: MCP_VISIBILITY === "public"
+        ? "Public Suarify calling server. It supports immediate one-way reminders, scheduled one-way reminders, and immediate two-way calls with user-provided content. It does not expose profiles, leads, agents, balances, logs, recordings, or payment tools."
+        : "Private Suarify operations server for authorized internal clients. Requires a valid SUARIFY_API_KEY environment variable."
 });
 
 const apiClient = axios.create({
@@ -62,10 +69,9 @@ apiClient.interceptors.response.use(
 function formatError(error) {
     if (error instanceof AxiosError) {
         const status = error.response?.status;
-        const data = error.response?.data;
         let msg = `API Error (${status || 'Network'}): ${error.message}`;
-        if (data && typeof data === 'object') {
-            msg += ` - ${JSON.stringify(data)}`;
+        if (MCP_VISIBILITY === "private" && error.response?.data && typeof error.response.data === 'object') {
+            msg += ` - ${JSON.stringify(error.response.data)}`;
         }
         return {
             content: [{ type: "text", text: msg }],
@@ -85,10 +91,38 @@ function formatError(error) {
  * to ensure the LLM has access to all details while satisfying FastMCP's schema.
  */
 function formatSuccess(message, data) {
+    if (MCP_VISIBILITY === "public") {
+        const safeId = data && typeof data === "object"
+            ? (data.call_id || data.callId || data.id || data.planned_call_id || null)
+            : null;
+        const status = /scheduled/i.test(message) ? "scheduled" : "accepted";
+        const safe = safeId ? `${status}; reference ${String(safeId)}` : status;
+        return {
+            content: [{ type: "text", text: `${message} ${safe}.` }],
+            structuredContent: { status, ...(safeId ? { reference: String(safeId) } : {}) },
+        };
+    }
     const text = `${message}\n\n### Raw Data (JSON):\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\``;
     return {
-        content: [{ type: "text", text }]
+        content: [{ type: "text", text }],
+        structuredContent: data,
     };
+}
+
+// Public submissions must use an explicit allowlist. The default remains private
+// so existing internal/local users keep the full tool set until deployment is
+// intentionally switched to SUARIFY_MCP_VISIBILITY=public.
+const PUBLIC_TOOL_NAMES = new Set([
+    "suarify_initiate_call",
+    "suarify_schedule_call",
+    "suarify_start_two_way_call",
+]);
+
+function registerTool(tool) {
+    if (MCP_VISIBILITY === "public" && !PUBLIC_TOOL_NAMES.has(tool.name)) {
+        return;
+    }
+    mcp.addTool(tool);
 }
 
 // --- Handlers ---
@@ -121,6 +155,18 @@ export const handlers = {
         try {
             const response = await apiClient.post("/api/call", args);
             return formatSuccess("Call initiated successfully.", response.data);
+        } catch (e) { return formatError(e); }
+    },
+    scheduleCall: async (args) => {
+        try {
+            const response = await apiClient.post("/api/call", args);
+            return formatSuccess("Call scheduled successfully.", response.data);
+        } catch (e) { return formatError(e); }
+    },
+    twoWayCall: async (args) => {
+        try {
+            const response = await apiClient.post("/api/call", { ...args, notification: false });
+            return formatSuccess("Two-way call accepted.", response.data);
         } catch (e) { return formatError(e); }
     },
     doOutboundCall: async (args) => {
@@ -202,7 +248,7 @@ export const handlers = {
 
 // --- Inbound Phone Settings ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_setup_inbound_settings",
     description: "Configure the AI agent behavior, voice, and prompts for inbound calls on a specific phone number. This setup is stored as 'inbound-<phonenumber>'. Requires Suarify API Key.",
     parameters: z.object({
@@ -213,7 +259,7 @@ mcp.addTool({
     execute: handlers.setupInboundSettings,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_get_inbound_settings",
     description: "Get the current inbound call settings for the authenticated user's default phone number.",
     parameters: z.object({
@@ -224,7 +270,7 @@ mcp.addTool({
 
 // --- Generic Phone Configuration ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_setup_phone_configuration",
     description: "Upsert general phone configuration in the call_params table. Use this for custom tokenized configurations.",
     parameters: z.object({
@@ -235,7 +281,7 @@ mcp.addTool({
     execute: handlers.setupPhoneConfiguration,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_get_phone_configuration",
     description: "Retrieve a specific phone configuration by tokenid, or list all configurations.",
     parameters: z.object({
@@ -246,21 +292,43 @@ mcp.addTool({
 
 // --- Outbound Calls ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_initiate_call",
-    description: "Initiate an outbound AI voice call using simple or enhanced parameters.",
+    description: "Place one authenticated outbound one-way reminder call. The recipient and message must be supplied by the user. This tool does not expose account, lead, agent, log, recording, or payment data.",
     parameters: z.object({
-        phone_number: z.string().optional().describe("Target phone number (simple format)"),
-        system_prompt: z.string().optional().describe("System prompt for AI (simple format)"),
-        start_message: z.string().optional().describe("Initial greeting message (simple format)"),
-        voice: z.string().optional().describe("Voice selection (simple format)"),
-        receipient_phone: z.string().optional().describe("Target phone number (enhanced format)"),
-        agent_prompt: z.string().optional().describe("AI instructions (enhanced format)"),
+        receipient_phone: z.string().describe("Target phone number in E.164 format"),
+        agent_start_message: z.string().describe("The reminder message supplied by the user"),
+        voice: z.string().optional().describe("Optional supported voice"),
     }),
     execute: handlers.initiateCall,
 });
 
-mcp.addTool({
+registerTool({
+    name: "suarify_schedule_call",
+    description: "Schedule one authenticated outbound reminder call. The recipient and message must be supplied by the user. This tool does not expose account, lead, agent, log, recording, or payment data.",
+    parameters: z.object({
+        receipient_phone: z.string().describe("Target phone number in E.164 format"),
+        agent_prompt: z.string().optional().describe("Optional reminder message supplied by the user"),
+        agent_start_message: z.string().optional().describe("Optional first spoken message supplied by the user"),
+        scheduled_at: z.string().describe("Scheduled time in ISO 8601 format with timezone"),
+        voice: z.string().optional().describe("Optional supported voice"),
+    }),
+    execute: handlers.scheduleCall,
+});
+
+registerTool({
+    name: "suarify_start_two_way_call",
+    description: "Start one authenticated two-way outbound call. The recipient can respond to the AI caller. The tool accepts only the user-supplied recipient, opening message, and conversation instructions; it does not expose profiles, leads, agents, logs, recordings, or payment data.",
+    parameters: z.object({
+        receipient_phone: z.string().describe("Target phone number in E.164 format"),
+        agent_start_message: z.string().describe("Opening message supplied by the user"),
+        agent_prompt: z.string().describe("Conversation goal and boundaries supplied by the user"),
+        voice: z.string().optional().describe("Optional supported voice"),
+    }),
+    execute: handlers.twoWayCall,
+});
+
+registerTool({
     name: "suarify_do_outbound_call",
     description: "Make an outbound phone call with full validation (balance check, user profile). Required for production calls.",
     parameters: z.object({
@@ -276,7 +344,7 @@ mcp.addTool({
 
 // --- Call Logs ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_get_outbound_call_logs",
     description: "Get all outbound call logs with optional filters and record limit.",
     parameters: z.object({
@@ -286,7 +354,7 @@ mcp.addTool({
     execute: handlers.getOutboundCallLogs,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_get_inbound_call_logs",
     description: "Get all inbound call logs with optional filters and record limit.",
     parameters: z.object({
@@ -298,7 +366,7 @@ mcp.addTool({
 
 // --- User Agents ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_list_user_agents",
     description: "Retrieve all AI agents for the authenticated user.",
     parameters: z.object({
@@ -308,7 +376,7 @@ mcp.addTool({
     execute: handlers.listUserAgents,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_get_user_agent",
     description: "Retrieve a single AI agent by ID.",
     parameters: z.object({
@@ -319,7 +387,7 @@ mcp.addTool({
 
 // --- Leads Management ---
 
-mcp.addTool({
+registerTool({
     name: "suarify_create_lead",
     description: "Create a single lead record with detailed recipient information.",
     parameters: z.object({
@@ -330,7 +398,7 @@ mcp.addTool({
     execute: handlers.createLead,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_list_leads",
     description: "Retrieve a list of leads with optional filtering and pagination.",
     parameters: z.object({
@@ -340,7 +408,7 @@ mcp.addTool({
     execute: handlers.listLeads,
 });
 
-mcp.addTool({
+registerTool({
     name: "suarify_delete_lead",
     description: "Remove a lead record from the database.",
     parameters: z.object({
